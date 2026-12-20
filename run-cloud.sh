@@ -132,6 +132,10 @@ echo "RDS Endpoint: $DB_HOST"
 
 echo "=== [6/9] Tao Launch Templates & Auto Scaling Groups ==="
 AMI_ID=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
+KEY_NAME="${PROJECT}-key-${SUFFIX}"
+aws ec2 create-key-pair --key-name "$KEY_NAME" --query KeyMaterial --output text > "$TMP_DIR/bdu-key.pem"
+chmod 400 "$TMP_DIR/bdu-key.pem"
+aws s3 cp "$TMP_DIR/bdu-key.pem" "s3://${SRC_BUCKET}/bdu-key.pem" >/dev/null
 
 cat > "$TMP_DIR/ud-be.sh" <<EOF
 #!/bin/bash
@@ -247,10 +251,10 @@ UD_BE_B64=$(base64 -w 0 "$TMP_DIR/ud-be.sh")
 UD_FE_B64=$(base64 -w 0 "$TMP_DIR/ud-fe.sh")
 
 cat > "$TMP_DIR/lt-be.json" <<EOF
-{"ImageId":"${AMI_ID}","InstanceType":"t3.micro","IamInstanceProfile":{"Name":"${EC2_PROFILE}"},"SecurityGroupIds":["${SG_BE}"],"UserData":"${UD_BE_B64}","TagSpecifications":[{"ResourceType":"instance","Tags":[{"Key":"Name","Value":"${PROJECT}-backend-ec2"}]}]}
+{"ImageId":"${AMI_ID}","InstanceType":"t3.micro","KeyName":"${KEY_NAME}","IamInstanceProfile":{"Name":"${EC2_PROFILE}"},"SecurityGroupIds":["${SG_BE}"],"UserData":"${UD_BE_B64}","TagSpecifications":[{"ResourceType":"instance","Tags":[{"Key":"Name","Value":"${PROJECT}-backend-ec2"}]}]}
 EOF
 cat > "$TMP_DIR/lt-fe.json" <<EOF
-{"ImageId":"${AMI_ID}","InstanceType":"t3.micro","IamInstanceProfile":{"Name":"${EC2_PROFILE}"},"SecurityGroupIds":["${SG_FE}"],"UserData":"${UD_FE_B64}","TagSpecifications":[{"ResourceType":"instance","Tags":[{"Key":"Name","Value":"${PROJECT}-frontend-ec2"}]}]}
+{"ImageId":"${AMI_ID}","InstanceType":"t3.micro","KeyName":"${KEY_NAME}","IamInstanceProfile":{"Name":"${EC2_PROFILE}"},"SecurityGroupIds":["${SG_FE}"],"UserData":"${UD_FE_B64}","TagSpecifications":[{"ResourceType":"instance","Tags":[{"Key":"Name","Value":"${PROJECT}-frontend-ec2"}]}]}
 EOF
 
 LT_BE_ID=$(aws ec2 create-launch-template --launch-template-name "${PROJECT}-lt-be-${SUFFIX}" --launch-template-data "file://${TMP_DIR}/lt-be.json" --query LaunchTemplate.LaunchTemplateId --output text)
@@ -298,13 +302,15 @@ mk_branch() {
   aws ec2 associate-route-table --route-table-id "$rt" --subnet-id "$sub" >/dev/null
   sg=$(mk_sg "$v" "${PROJECT}-sg-${short}-${SUFFIX}" "Branch ${short}")
   aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 22 --cidr 0.0.0.0/0 >/dev/null
-  ec2=$(aws ec2 run-instances --image-id "$AMI_ID" --instance-type t3.micro --subnet-id "$sub" --security-group-ids "$sg" --iam-instance-profile "Name=${EC2_PROFILE}" --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT}-ec2-${short}}]" --query Instances[0].InstanceId --output text)
+  ec2=$(aws ec2 run-instances --image-id "$AMI_ID" --instance-type t3.micro --key-name "$KEY_NAME" --subnet-id "$sub" --security-group-ids "$sg" --iam-instance-profile "Name=${EC2_PROFILE}" --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT}-ec2-${short}}]" --query Instances[0].InstanceId --output text)
   pcx=$(aws ec2 create-vpc-peering-connection --vpc-id "$v" --peer-vpc-id "$VPC_ID" --query VpcPeeringConnection.VpcPeeringConnectionId --output text)
   aws ec2 accept-vpc-peering-connection --vpc-peering-connection-id "$pcx" >/dev/null
   aws ec2 create-tags --resources "$pcx" --tags Key=Name,Value="${PROJECT}-pcx-${short}-to-main"
   aws ec2 create-route --route-table-id "$rt" --destination-cidr-block 10.0.0.0/16 --vpc-peering-connection-id "$pcx" >/dev/null
   aws ec2 create-route --route-table-id "$RT_PRIV" --destination-cidr-block "$vcidr" --vpc-peering-connection-id "$pcx" >/dev/null
   aws ec2 authorize-security-group-ingress --group-id "$SG_FE" --protocol tcp --port 80 --cidr "$vcidr" >/dev/null
+  aws ec2 authorize-security-group-ingress --group-id "$SG_FE" --protocol tcp --port 22 --cidr "$vcidr" >/dev/null
+  aws ec2 authorize-security-group-ingress --group-id "$SG_BE" --protocol tcp --port 22 --cidr "$vcidr" >/dev/null
   echo "${ec2} ${pcx}"
 }
 read -r EC2_CM PCX_CM <<< "$(mk_branch camau   10.1.0.0/16 10.1.1.0/24)"
@@ -312,6 +318,9 @@ read -r EC2_DN PCX_DN <<< "$(mk_branch dongnam 10.2.0.0/16 10.2.1.0/24)"
 
 sleep 20
 FE_IP=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=${VPC_ID}" "Name=tag:Name,Values=${PROJECT}-frontend-ec2" "Name=instance-state-name,Values=pending,running" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+BE_IP=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=${VPC_ID}" "Name=tag:Name,Values=${PROJECT}-backend-ec2" "Name=instance-state-name,Values=pending,running" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+CM_PUB=$(aws ec2 describe-instances --instance-ids "$EC2_CM" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+DN_PUB=$(aws ec2 describe-instances --instance-ids "$EC2_DN" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 
 echo ""
 echo "============================================================"
@@ -322,6 +331,11 @@ echo "Route 53         : nslookup ${DOMAIN} ${NS1}"
 echo "Frontend Priv IP : ${FE_IP}"
 echo "EC2 Ca Mau       : ${EC2_CM} | Peering: ${PCX_CM}"
 echo "EC2 Dong Nam     : ${EC2_DN} | Peering: ${PCX_DN}"
+echo "Key SSH (.pem)   : tai bdu-key.pem tu S3 bucket ${SRC_BUCKET}"
+echo "SSH Ca Mau (PS)  : ssh -i bdu-key.pem ec2-user@${CM_PUB}"
+echo "SSH Dong Nam (PS): ssh -i bdu-key.pem ec2-user@${DN_PUB}"
+echo "SSH Backend (PS) : ssh -i bdu-key.pem -J ec2-user@${CM_PUB} ec2-user@${BE_IP}"
+echo "SSH Frontend (PS): ssh -i bdu-key.pem -J ec2-user@${CM_PUB} ec2-user@${FE_IP}"
 echo ""
 echo "Lenh dan vao EC2 Ca Mau & EC2 Dong Nam (EC2 Instance Connect) de chup 2.3 & 2.4:"
 echo "hostname && hostname -I && curl -i http://${FE_IP}/ | head -n 15 && curl -s http://${FE_IP}/api/todos ; echo ''"
